@@ -260,11 +260,15 @@ function mergeWindows(trains){
   return w;
 }
 
+// e.g. "Skipton train passes 21:46, Leeds/Bradford fast train 21:47 (timetable)".
+// "Fast" = does not stop at Steeton or Cononley, so it never appears on the live boards.
 function describe(win){
-  var s=win.trains.map(function(x){
-    return 'to '+x.dir+(x.src==='live'?'':(x.onBoard===false?' (timetable, non-stopping)':' (timetable)'));
+  var live=0,s=win.trains.map(function(x,i){
+    if(x.src==='live')live++;
+    return x.dir+(x.onBoard===false?' fast':'')+' train '+(i?'':'passes ')+hm(x.t);
   }).join(', ');
-  return 'Train'+(win.trains.length>1?'s ':' ')+s;
+  var src=live===win.trains.length?'live':live?'live + timetable':'timetable';
+  return s+' ('+src+')';
 }
 
 // Windows -> what to display now.
