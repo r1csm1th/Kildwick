@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>Kildwick Crossing</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kildwick">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1013" media="(prefers-color-scheme: dark)">
+<link rel="apple-touch-icon" id="icon">
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--text:#14171c;--muted:#5d6672;--up:#1f9d55;--down:#d93a3a;--warn:#b7791f;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1013;--card:#1a1d22;--text:#f0f2f5;--muted:#9aa3ae;--up:#3ec97a;--down:#ff5d5d;--warn:#f0b429}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,system-ui,"Segoe UI",sans-serif;min-height:100vh;display:flex;justify-content:center;overflow-x:hidden}
+main{width:100%;max-width:440px;padding:calc(20px + env(safe-area-inset-top,0px)) calc(16px + env(safe-area-inset-right,0px)) calc(32px + env(safe-area-inset-bottom,0px)) calc(16px + env(safe-area-inset-left,0px))}
+h1{font-size:15px;font-weight:600;color:var(--muted);margin:0 0 14px;letter-spacing:.04em;text-transform:uppercase}
+.card{background:var(--card);border-radius:22px;padding:28px 20px;text-align:center;border:3px solid var(--c,var(--muted))}
+.card.up{--c:var(--up)}.card.down{--c:var(--down)}
+.state{font-size:64px;font-weight:800;line-height:1;color:var(--c,var(--muted));margin:4px 0 6px}
+.label{color:var(--muted);font-size:16px;margin:0 0 18px}
+.count{font-size:48px;font-weight:700;font-variant-numeric:tabular-nums;margin:0}
+.sub{color:var(--muted);font-size:14px;margin:6px 0 0;min-height:1.2em}
+.list{background:var(--card);border-radius:16px;padding:14px 16px;margin-top:16px;font-size:15px}
+.list h2{font-size:13px;color:var(--muted);margin:0 0 8px;text-transform:uppercase;letter-spacing:.04em}
+.row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding:8px 0;border-top:1px solid rgba(128,128,128,.2);font-variant-numeric:tabular-nums}
+.row:first-child{border-top:0}
+.row.now{font-weight:700;color:var(--down)}
+.row .why{flex-basis:100%;font-size:12px;color:var(--muted);font-weight:400}
+#src{font-size:13px;margin:12px 2px 0;line-height:1.4;color:var(--muted);overflow-wrap:anywhere}
+#src.ok b{color:var(--up)}#src.part b{color:var(--warn)}#src.bad b{color:var(--down)}
+</style>
+</head>
+<body>
+<main>
+<h1>Kildwick level crossing</h1>
+<div class="card" id="card">
+  <div class="state" id="state">--</div>
+  <p class="label" id="label">Loading…</p>
+  <p class="count" id="count">--:--</p>
+  <p class="sub" id="sub"></p>
+</div>
+<div class="list"><h2>Next closures</h2><div id="next"></div></div>
+<p id="src" role="status"></p>
+</main>
+<script>
+// ================= SETTINGS (all tunable) =================
+var HUXLEY = 'https://huxley2.azurewebsites.net'; // Huxley 2 instance (https). Self-host to keep the token server-side.
+// National Rail OpenLDBWS token (a GUID). The public demo server has none configured and fails every
+// board request without a valid one (HTTP 500 with no CORS header, which browsers report as "Failed to fetch").
+// Leave blank if your own instance holds the token.
+var TOKEN = '';
+
+var OFFSET_FROM_STEETON_MIN  = 2;   // Steeton & Silsden departure -> passing the crossing (estimate)
+var OFFSET_FROM_CONONLEY_MIN = 3;   // Cononley departure -> passing the crossing (estimate)
+var DOWN_BEFORE_SEC = 150;          // assumed: barriers down this long before the train reaches the crossing
+var UP_AFTER_SEC    = 90;           // assumed: barriers up this long after it passes
+var REFRESH_SEC     = 60;           // live data refresh interval
+var DELAY_PAD_MIN   = 10;           // etd "Delayed" with no new time: assume scheduled + this
+var ROLLOVER_HOURS  = 6;            // a board time more than this far in the past is tomorrow (and vice versa)
+var TIME_OFFSET_MIN = -5;           // include trains that have just left the station but not yet reached the crossing
+var TIME_WINDOW_MIN = 90;           // how far ahead each board looks (Darwin allows up to 120)
+var NUM_ROWS        = 10;
+var FETCH_TIMEOUT_MS = 10000;
+var STALE_AFTER_REFRESHES = 3;      // keep showing the last live data for this many failed refreshes, then use the timetable
+var LIST_COUNT      = 4;            // closures shown in the list
+
+// There is no station at Kildwick (closed 1965). Use the neighbouring stations and add a travel offset.
+var BOARDS = [
+  {name:'Skipton',        from:'SON', to:'SKI', offsetMin:OFFSET_FROM_STEETON_MIN,  tt:'toSkipton'}, // Steeton & Silsden -> Skipton
+  {name:'Leeds/Bradford', from:'CEY', to:'SHY', offsetMin:OFFSET_FROM_CONONLEY_MIN, tt:'toLeeds'}    // Cononley -> Shipley (all Leeds/Bradford trains call there)
+];
+
+// Trains that do not call at the board station (e.g. Carlisle/Lancaster/LNER expresses) pass the crossing this
+// fraction of the way through their Skipton<->Keighley running time (estimate; Kildwick is roughly midway).
+var NON_STOP_FRACTION = 0.5;
+
+// Days the timetable does not apply: 'none' = no trains, or 'weekday' / 'sat' / 'sun' to use that pattern.
+// Check Northern's bank holiday arrangements and add dates here.
+var DAY_OVERRIDES = {'2026-12-25':'none', '2026-12-26':'none'};
+
+// Fallback timetable: Northern "Skipton to Leeds and Bradford Forster Square (Airedale Line)", 13 Dec 2026 to 15 May 2027.
+// One entry per train, times in travel order, '-' = does not call. Prefix SX: = Mondays to Fridays only, SO: = Saturdays only.
+//   toLeeds:   Skipton d / Cononley d / Steeton & Silsden d / Keighley d
+//   toSkipton: Keighley d / Steeton & Silsden d / Cononley d / Skipton a
+var TIMETABLE = {
+  validFrom:'2026-12-13', validTo:'2027-05-15',
+  monSat:{
+    toLeeds:
+    '0544/0549/0554/0559 0604/0609/0613/0618 0620/0625/0630/0635 0634/0639/0643/0648 0640/0645/0650/0655 0656/-/-/0707 '+
+    '0701/0706/0711/0716 0709/0714/0718/0723 0716/0721/0726/0732 0729/0734/0739/0744 0738/0743/0748/0753 0744/0749/0754/0759 '+
+    'SX:0754/-/0802/0807 SO:0754/-/0802/0807 0804/-/0812/0817 0810/0815/0820/0825 0820/0825/0830/0835 0834/0839/0843/0848 '+
+    '0845/0850/0855/0900 0904/0909/0913/0918 0920/0925/0930/0935 0947/0952/0957/1002 SO:0959/-/-/1009 1004/1009/1013/1018 '+
+    '1017/1022/1027/1032 SX:1029/-/-/1039 1047/1052/1057/1102 1059/-/-/1109 1104/1109/1113/1118 1120/1125/1130/1135 '+
+    'SO:1131/-/-/1141 1147/1152/1157/1202 1159/-/-/1209 1204/1210/1214/1219 1217/1222/1227/1232 1247/1252/1257/1302 '+
+    '1300/-/-/1310 1305/1310/1314/1319 1320/1325/1330/1335 1347/1352/1357/1402 1400/-/-/1410 1405/1410/1414/1419 '+
+    '1417/1422/1427/1432 1434/1439/1443/1448 1447/1452/1457/1502 1504/1509/1513/1518 1520/1525/1530/1535 1530/-/-/1540 '+
+    '1535/1540/1544/1549 1547/1552/1557/1602 1600/-/-/1610 1605/1610/1614/1619 1616/1621/1626/1631 1634/1639/1643/1648 '+
+    '1647/1652/1657/1702 1659/-/-/1709 1704/1709/1713/1718 1720/1725/1730/1735 1732/1737/1741/1746 1747/1752/1757/1802 '+
+    '1803/1808/1812/1817 1817/1822/1827/1832 1829/-/-/1839 1841/1846/1850/1855 1847/1852/1857/1902 1859/-/-/1909 '+
+    '1904/1909/1913/1918 1917/1922/1927/1932 1934/1939/1943/1948 1948/1953/1958/2003 2005/2010/2014/2019 2017/2022/2027/2032 '+
+    'SO:2029/-/-/2039 SX:2029/-/-/2039 2034/2039/2043/2048 2047/2052/2057/2102 2117/2122/2127/2132 2134/2139/2143/2148 '+
+    '2143/-/-/2155 2148/2153/2158/2203 2212/-/-/2222 2227/2233/2237/2242 2234/2239/2243/2248 2249/2254/2259/2304',
+    toSkipton:
+    'SX:0543/0547/0552/0559 0623/0627/0632/0639 SO:0648/0652/0657/0705 SX:0656/0701/0706/0713 SO:0656/0701/0706/0713 SX:0703/0708/0713/0721 '+
+    'SO:0703/0708/0713/0723 0721/0726/0731/0738 0732/0738/0742/0750 0751/0756/0801/0808 0802/0808/0812/0820 0813/-/-/0824 '+
+    '0822/0827/0831/0838 0832/0838/0842/0850 0842/-/-/0855 0851/0857/0901/0908 0858/0903/0908/0914 0920/0925/0930/0937 '+
+    '0928/0934/0938/0946 0944/-/-/0955 0951/0957/1001/1009 1002/1008/1012/1019 1021/1027/1031/1038 1032/1038/1042/1049 '+
+    '1043/-/-/1055 1051/1057/1101/1108 1113/-/-/1125 1121/1127/1131/1139 1132/1138/1142/1148 1152/1157/1202/1210 '+
+    '1221/1227/1231/1238 1232/1238/1242/1249 1243/-/-/1256 1251/1256/1300/1309 1321/1327/1331/1339 1332/1338/1342/1349 '+
+    '1343/-/-/1355 1351/1357/1401/1409 1422/1427/1432/1439 1432/1438/1442/1451 1443/-/-/1457 1452/1458/1502/1509 '+
+    '1521/1527/1531/1540 1532/1538/1542/1549 1543/-/-/1554 1551/1557/1601/1609 1602/1608/1612/1620 1621/1627/1631/1638 '+
+    '1632/1638/1642/1649 1651/1657/1701/1708 1702/1708/1712/1719 1713/-/-/1725 1721/1727/1731/1738 1733/1739/1743/1751 '+
+    '1744/1750/1754/1801 1754/1759/-/1809 1802/1808/1812/1821 1813/1819/1823/1830 1821/1827/1831/1840 1832/1838/1842/1849 '+
+    '1842/-/-/1854 1851/1857/1901/1909 1902/1908/1912/1921 1923/1928/1933/1940 1932/1938/1942/1952 1943/-/-/1958 '+
+    '1956/2001/2006/2013 2002/2008/2012/2021 2012/-/-/2026 2025/2030/2035/2042 2032/2038/2042/2051 2055/2101/2105/2112 '+
+    '2100/-/-/2118 2109/2115/2119/2126 2127/2132/2136/2143 2141/2145/2149/2156 2155/2200/2205/2212 2223/2228/2232/2238 '+
+    '2232/2238/2242/2248 2255/2300/2304/2311 2321/2327/2331/2338 2332/2338/2342/2349 2349/2354/2358/0004'
+  },
+  sun:{
+    toLeeds:
+    '0833/0838/0843/0848 0842/0847/0851/0856 0907/0912/0917/0922 0937/0942/0946/0951 1007/1012/1017/1022 1030/-/-/1040 '+
+    '1037/1042/1046/1051 1107/1112/1117/1122 1130/-/-/1140 1137/1142/1146/1151 1207/1212/1217/1222 1221/-/-/1232 '+
+    '1237/1242/1246/1251 1307/1312/1317/1322 1337/1342/1346/1351 1407/1412/1417/1422 1431/-/-/1441 1437/1442/1446/1451 '+
+    '1458/-/-/1508 1507/1512/1517/1522 1537/1542/1546/1551 1558/-/-/1608 1607/1612/1617/1622 1637/1642/1646/1651 '+
+    '1707/-/-/1717 1712/1717/1722/1727 1727/-/-/1737 1737/1742/1746/1751 1759/-/-/1809 1808/1813/1818/1823 '+
+    '1837/1842/1846/1851 1905/-/-/1915 1912/1917/1922/1927 1930/-/-/1940 1937/1942/1946/1951 2007/2012/2017/2022 '+
+    '2037/2042/2046/2051 2118/-/-/2128 2123/2128/2133/2138 2134/-/-/2144 2139/2144/2148/2153 2211/2216/2221/2226 '+
+    '2313/2319/2323/2329',
+    toSkipton:
+    '0858/0903/0908/0915 0936/0940/0945/0952 1009/1014/1018/1026 1041/1046/1050/1057 1056/-/-/1108 1109/1114/1118/1126 '+
+    '1138/-/-/1148 1145/1150/1154/1201 1209/1214/1218/1226 1218/-/-/1230 1241/1246/1250/1257 1255/-/-/1306 '+
+    '1309/1314/1318/1326 1341/1346/1350/1357 1352/-/-/1404 1409/1414/1418/1425 1440/1445/1450/1457 1447/-/-/1502 '+
+    '1509/1514/1518/1526 1540/1545/1550/1557 1556/-/-/1609 1609/1614/1618/1626 1633/1638/1643/1650 1647/-/-/1701 '+
+    '1709/1714/1718/1727 1740/1745/1750/1757 1755/-/-/1807 1809/1814/1818/1825 1841/1846/1851/1858 1909/1914/1918/1925 '+
+    '1917/-/-/1933 1941/1946/1950/1957 2009/2014/2018/2026 2041/2046/2050/2057 2056/-/-/2110 2109/2114/2118/2124 '+
+    '2141/2146/2150/2156 2209/2214/2218/2225 2245/2250/2254/2300 2309/2314/2318/2325 2351/2356/0001/0007'
+  }
+};
+
+// ?mock=1 fabricates trains relative to now (no API). ?debug=1 logs every response, not just the first.
+var QS    = typeof location !== 'undefined' ? location.search : '';
+var MOCK  = /[?&]mock=1\b/.test(QS);
+var DEBUG = /[?&]debug=1\b/.test(QS);
+// ================= END SETTINGS =================
+
+var MIN = 60e3, HOUR = 3600e3, DAY = 86400e3;
+function pad(n){return n<10?'0'+n:''+n;}
+function hm(d){return pad(d.getHours())+':'+pad(d.getMinutes());}
+function hms(d){return hm(d)+':'+pad(d.getSeconds());}
+function ymd(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());}
+function dayType(d){var o=DAY_OVERRIDES[ymd(d)];if(o)return o;var w=d.getDay();return w===0?'sun':(w===6?'sat':'weekday');}
+
+// ---------- pure logic (no DOM or network; `now` is always passed in) ----------
+
+// "HH:MM" board time -> Date nearest to `now`, handling midnight in both directions.
+function toDate(hhmm,now){
+  var m=/^(\d{1,2}):(\d{2})$/.exec(String(hhmm||'').trim());
+  if(!m||+m[1]>23||+m[2]>59)return null;
+  var d=new Date(now.getFullYear(),now.getMonth(),now.getDate(),+m[1],+m[2],0);
+  var diff=d-now;
+  if(diff<-ROLLOVER_HOURS*HOUR)d=new Date(d.getTime()+DAY);           // 23:58 now, board says 00:30
+  else if(diff>(24-ROLLOVER_HOURS)*HOUR)d=new Date(d.getTime()-DAY);   // 00:02 now, board says 23:58
+  return d;
+}
+
+// Expected departure from the board station, or null if cancelled/unusable.
+function serviceTime(s,now){
+  if(!s||s.isCancelled)return null;
+  var e=String(s.etd||'').trim();
+  if(/cancel/i.test(e))return null;
+  if(/^\d{1,2}:\d{2}$/.test(e))return toDate(e,now);     // late/early with a new time
+  var d=toDate(s.std,now);                               // "On time", "No report", missing
+  if(d&&/delay/i.test(e))d=new Date(d.getTime()+DELAY_PAD_MIN*MIN); // delayed, no new time
+  return d;
+}
+
+// Board services -> [{t:Date at crossing, dir, src}]
+function crossingTimes(board,services,now){
+  var out=[];
+  (services||[]).forEach(function(s){
+    var t=serviceTime(s,now);
+    if(t)out.push({t:new Date(t.getTime()+board.offsetMin*MIN),dir:board.name,src:'live'});
+  });
+  return out;
+}
+
+// One timetable entry ("SKI/CEY/SON/KEI" in travel order) -> minutes after midnight of the service day at
+// the crossing. Uses the board station (2nd time) + offset, like the live data; trains that do not call there
+// are interpolated between Skipton and Keighley. onBoard=false means the live board can never show the train.
+function ttCrossing(entry,board){
+  var p=entry.replace(/^S[OX]:/,'').split('/'),m=[],prev=-1;
+  for(var i=0;i<4;i++){
+    if(!/^\d{4}$/.test(p[i]||'')){m.push(null);continue;}
+    var v=+p[i].slice(0,2)*60+ +p[i].slice(2);
+    while(prev>=0&&v<prev)v+=1440; // runs past midnight
+    m.push(v);prev=v;
+  }
+  if(m[1]!==null)return {min:m[1]+board.offsetMin,onBoard:true};
+  if(m[0]===null||m[3]===null)return null;
+  var f=board.tt==='toLeeds'?NON_STOP_FRACTION:1-NON_STOP_FRACTION; // fraction is measured from Skipton
+  return {min:m[0]+f*(m[3]-m[0]),onBoard:false};
+}
+
+var ttCache={};
+function timetableDay(type){
+  if(ttCache[type])return ttCache[type];
+  var src=type==='sun'?TIMETABLE.sun:TIMETABLE.monSat,out=[];
+  BOARDS.forEach(function(b){
+    String((src&&src[b.tt])||'').trim().split(/\s+/).forEach(function(e){
+      if(!e||(/^SX:/.test(e)&&type!=='weekday')||(/^SO:/.test(e)&&type!=='sat'))return;
+      var c=ttCrossing(e,b);
+      if(c)out.push({min:c.min,dir:b.name,onBoard:c.onBoard});
+    });
+  });
+  return (ttCache[type]=out);
+}
+
+function fallbackTrains(now){
+  var out=[];
+  for(var i=-1;i<=1;i++){
+    var b=new Date(now.getFullYear(),now.getMonth(),now.getDate()+i),type=dayType(b);
+    if(type!=='weekday'&&type!=='sat'&&type!=='sun')continue; // 'none'
+    timetableDay(type).forEach(function(x){
+      out.push({t:new Date(b.getFullYear(),b.getMonth(),b.getDate(),0,0,Math.round(x.min*60)),dir:x.dir,src:'timetable',onBoard:x.onBoard});
+    });
+  }
+  return out;
+}
+
+// Live trains, plus timetable trains the live data cannot cover: beyond the boards' horizon, trains that do
+// not call at the board station, and directions whose board failed. With no usable live data, timetable only.
+function allTrains(now,live,coverEnd,liveDirs){
+  var tt=fallbackTrains(now);
+  if(!live)return tt;
+  var t=live.slice();
+  tt.forEach(function(x){
+    if(x.t>coverEnd||!x.onBoard||(liveDirs&&liveDirs.indexOf(x.dir)<0))t.push(x);
+  });
+  return t;
+}
+
+function timetableExpired(now){return ymd(now)>TIMETABLE.validTo;}
+
+// Trains -> sorted, merged closure windows [T - DOWN_BEFORE, T + UP_AFTER].
+function mergeWindows(trains){
+  var t=trains.slice().sort(function(a,b){return a.t-b.t;}),w=[];
+  t.forEach(function(x){
+    var s=new Date(x.t.getTime()-DOWN_BEFORE_SEC*1000),e=new Date(x.t.getTime()+UP_AFTER_SEC*1000),l=w[w.length-1];
+    if(l&&s<=l.end){
+      if(e>l.end)l.end=e;
+      l.trains.push(x);
+      if(x.src!=='live')l.est=true;
+    }else w.push({start:s,end:e,trains:[x],est:x.src!=='live'});
+  });
+  return w;
+}
+
+function describe(win){
+  var s=win.trains.map(function(x){
+    return 'to '+x.dir+(x.src==='live'?'':(x.onBoard===false?' (timetable, non-stopping)':' (timetable)'));
+  }).join(', ');
+  return 'Train'+(win.trains.length>1?'s ':' ')+s;
+}
+
+// Windows -> what to display now.
+function crossingStatus(windows,now){
+  var cur=null,upcoming=[];
+  windows.forEach(function(x){
+    if(now>=x.start&&now<x.end)cur=x;
+    else if(x.start>now)upcoming.push(x);
+  });
+  if(cur)return {state:'DOWN',secs:Math.max(0,(cur.end-now)/1000),at:cur.end,cur:cur,list:[cur].concat(upcoming).slice(0,LIST_COUNT)};
+  if(upcoming.length)return {state:'UP',secs:Math.max(0,(upcoming[0].start-now)/1000),at:upcoming[0].start,cur:null,list:upcoming.slice(0,LIST_COUNT)};
+  return {state:'UP',secs:null,at:null,cur:null,list:[]};
+}
+
+function fmt(sec){
+  if(typeof sec!=='number'||!isFinite(sec))return '--:--';
+  sec=Math.max(0,Math.ceil(sec));
+  var h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;
+  return h>0?h+':'+pad(m)+':'+pad(s):pad(m)+':'+pad(s);
+}
+
+function httpError(board,status){
+  var hint='';
+  if(status===500&&!TOKEN)hint=' (no token set: the demo server needs a National Rail token)';
+  else if(status===500)hint=' (server error, or token rejected)';
+  else if(status===401||status===403)hint=' (token missing or invalid)';
+  return board.from+': HTTP '+status+hint;
+}
+
+// ---------- network ----------
+var logged={};
+function inspect(board,j){
+  if(!DEBUG&&logged[board.from])return;
+  logged[board.from]=true;
+  console.info('[Kildwick] '+board.from+'->'+board.to+' raw response:',j);
+  if(!j||typeof j!=='object'||!('trainServices' in j))console.warn('[Kildwick] '+board.from+': no "trainServices" key; check the response shape');
+  var s=j&&j.trainServices&&j.trainServices[0];
+  if(s)['std','etd','isCancelled'].forEach(function(k){if(!(k in s))console.warn('[Kildwick] '+board.from+': service has no "'+k+'" field',s);});
+  if(s)console.table(j.trainServices.map(function(x){return {std:x.std,etd:x.etd,isCancelled:x.isCancelled,to:x.destination&&x.destination[0]&&x.destination[0].locationName};}));
+}
+
+function mockServices(board,now){
+  function at(m){return hm(new Date(now.getTime()+m*MIN));}
+  if(board.from==='SON')return [
+    {std:at(4),etd:'On time',isCancelled:false},
+    {std:at(34),etd:'Cancelled',isCancelled:true}];
+  return [
+    {std:at(5),etd:'On time',isCancelled:false},     // overlaps the SON train -> one merged closure
+    {std:at(35),etd:at(40),isCancelled:false},       // running late with a new time
+    {std:at(65),etd:'Delayed',isCancelled:false}];   // delayed, no new time
+}
+
+async function getBoard(board){
+  if(MOCK)return mockServices(board,new Date());
+  var url=HUXLEY+'/departures/'+board.from+'/to/'+board.to+'/'+NUM_ROWS+
+    '?timeOffset='+TIME_OFFSET_MIN+'&timeWindow='+TIME_WINDOW_MIN+
+    (TOKEN?'&accessToken='+encodeURIComponent(TOKEN):'');
+  var ctl=new AbortController(),timer=setTimeout(function(){ctl.abort();},FETCH_TIMEOUT_MS);
+  try{
+    var r=await fetch(url,{signal:ctl.signal,cache:'no-store'});
+    if(!r.ok)throw new Error(httpError(board,r.status));
+    var j=await r.json();
+    inspect(board,j);
+    return (j&&j.trainServices)||[]; // null when there are no services
+  }catch(e){
+    if(e&&e.name==='AbortError')throw new Error(board.from+': timed out');
+    if(e&&/^[A-Z]{3}: /.test(e.message))throw e;
+    // Huxley's error responses (e.g. HTTP 500 for a missing token) have no CORS header, so the browser
+    // only reports a generic network failure.
+    throw new Error(board.from+': '+((e&&e.message)||'network error')+(TOKEN?'':' (no token set: the demo server rejects requests without one)'));
+  }finally{clearTimeout(timer);}
+}
+
+// ---------- state ----------
+var live=null, liveDirs=null, liveAt=null, coverEnd=null, liveErr='', lastFetchOk=false, busy=false;
+
+async function refresh(){
+  if(busy)return;busy=true;
+  try{
+    var now=new Date(),trains=[],errs=[],dirs=[];
+    var results=await Promise.allSettled(BOARDS.map(getBoard));
+    results.forEach(function(r,i){
+      if(r.status==='fulfilled'){trains=trains.concat(crossingTimes(BOARDS[i],r.value,now));dirs.push(BOARDS[i].name);}
+      else errs.push((r.reason&&r.reason.message)||'error');
+    });
+    liveErr=errs.join('; ');
+    lastFetchOk=errs.length<BOARDS.length;
+    if(lastFetchOk){
+      live=trains;liveDirs=dirs;liveAt=now;
+      coverEnd=new Date(now.getTime()+(TIME_OFFSET_MIN+TIME_WINDOW_MIN)*MIN);
+    }
+    if(errs.length)console.warn('[Kildwick] '+liveErr);
+  }finally{busy=false;}
+  tick();
+}
+
+// ---------- display ----------
+function $(id){return document.getElementById(id);}
+function tick(){
+  var now=new Date();
+  var stale=!liveAt||(now-liveAt>STALE_AFTER_REFRESHES*REFRESH_SEC*1000);
+  var useLive=live&&!stale;
+  var st=crossingStatus(mergeWindows(allTrains(now,useLive?live:null,coverEnd,liveDirs)),now);
+
+  $('card').className='card '+(st.state==='DOWN'?'down':'up');
+  $('state').textContent=st.state;
+  if(st.state==='DOWN'){
+    $('label').textContent='Barriers likely down. Expected to lift in';
+  }else if(st.at){
+    $('label').textContent='Crossing likely open. Expected to go down in';
+  }else{
+    $('label').textContent='No closures expected in the data';
+  }
+  $('count').textContent=fmt(st.secs);
+  $('sub').textContent=st.at?'Around '+hm(st.at):'';
+
+  var box=$('next');box.textContent='';
+  st.list.forEach(function(x){
+    var row=document.createElement('div');row.className='row'+(x===st.cur?' now':'');
+    var a=document.createElement('span');a.textContent=(x===st.cur?'Down now':'Down '+hm(x.start));
+    var b=document.createElement('span');b.textContent='Up '+hm(x.end);
+    var why=document.createElement('span');why.className='why';
+    why.textContent=describe(x);
+    row.appendChild(a);row.appendChild(b);row.appendChild(why);box.appendChild(row);
+  });
+  if(!st.list.length){var r=document.createElement('div');r.className='row';r.textContent='None expected';box.appendChild(r);}
+
+  var el=$('src');el.textContent='';
+  var bold=document.createElement('b');
+  function text(t){el.appendChild(bold);el.appendChild(document.createTextNode(t));}
+  if(useLive&&lastFetchOk&&!liveErr){el.className='ok';bold.textContent=MOCK?'Mock data. ':'Live. ';text('Updated '+hms(liveAt)+'.');}
+  else if(useLive&&lastFetchOk){el.className='part';bold.textContent='Partly live. ';text('Updated '+hms(liveAt)+'. '+liveErr+'.');}
+  else if(useLive){el.className='bad';bold.textContent='Not live. ';text('Showing last live data from '+hms(liveAt)+' ('+liveErr+').');}
+  else if(!liveAt&&!liveErr){el.className='';bold.textContent='Connecting… ';text('Timetable estimate shown until live data arrives.');}
+  else{el.className='bad';bold.textContent='Not live. ';text('Using timetable estimate'+(liveErr?' ('+liveErr+')':'')+'.');}
+  if(timetableExpired(now))el.appendChild(document.createTextNode(' Timetable expired '+TIMETABLE.validTo+': update TIMETABLE.'));
+}
+
+// Home Screen icon (PNG, as iOS ignores SVG icons): a red/white barrier on green.
+function makeIcon(){
+  try{
+    var c=document.createElement('canvas');c.width=c.height=180;var g=c.getContext('2d');
+    g.fillStyle='#1f9d55';g.fillRect(0,0,180,180);
+    g.save();g.translate(90,100);g.rotate(-0.35);
+    for(var i=0;i<6;i++){g.fillStyle=i%2?'#fff':'#d93a3a';g.fillRect(-75+i*25,-11,25,22);}
+    g.restore();
+    g.fillStyle='#14171c';g.fillRect(18,60,16,90);
+    $('icon').href=c.toDataURL('image/png');
+  }catch(e){}
+}
+
+if(typeof document!=='undefined'){
+  makeIcon();
+  tick();setInterval(tick,1000);
+  refresh();setInterval(refresh,REFRESH_SEC*1000);
+  // Home Screen apps are frozen in the background: refresh as soon as the page is visible again.
+  document.addEventListener('visibilitychange',function(){if(!document.hidden){tick();refresh();}});
+}
+</script>
+</body>
+</html>
